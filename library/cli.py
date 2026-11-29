@@ -131,9 +131,14 @@ class ConsoleApp:
             print(f"  OK Returned {r.days_late} day(s) late. Penalty: {r.penalty.amount:g} DT (id {r.penalty.penalty_id}).")
         else:
             print("  OK Returned on time.")
-        for res in r.promoted:
-            m = self.s.members.get_member(res.member_id)
-            print(f"  -> Reservation {res.reservation_id}: {m.full_name} (id {m.member_id}) can now borrow this book.")
+        self.show_promoted_reservations(r.promoted)
+
+    def show_promoted_reservations(self, reservations):
+        for res in reservations:
+            member = self.s.members.get_member(res.member_id)
+            book = self.s.books.get_book(res.book_id)
+            print(f"  -> Reservation {res.reservation_id}: {member.full_name} (id {member.member_id}) "
+                  f"can now borrow '{book.title}'.")
 
     def active_loans(self):
         table(self.s.loans.active_loans(), [("Loan", "loan_id"), ("Member", "member"), ("Title", "title"),
@@ -145,8 +150,9 @@ class ConsoleApp:
         print(f"  OK Reservation {r.reservation_id} registered.")
 
     def cancel_reservation(self):
-        self.s.reservations.cancel(ask("Reservation id: ", int))
+        promoted = self.s.reservations.cancel(ask("Reservation id: ", int))
         print("  OK Reservation cancelled.")
+        self.show_promoted_reservations(promoted)
 
     def show_queue(self):
         table(self.s.reservations.queue(ask("Book id: ", int)),

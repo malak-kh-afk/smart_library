@@ -71,6 +71,7 @@ class BookService:
 class MemberService:
     def __init__(self, db):
         self.db = db
+        self.on_eligibility_change = None
 
     def register(self, first_name, last_name, email, member_type):
         email = v.valid_email(email)
@@ -90,7 +91,7 @@ class MemberService:
         return Member.from_row(row)
 
     def update_member(self, member_id, **changes):
-        self.get_member(member_id)
+        member = self.get_member(member_id)
         cleaners = {"first_name": lambda x: v.clean_text(x, "First name", 60),
                     "last_name": lambda x: v.clean_text(x, "Last name", 60),
                     "email": v.valid_email, "member_type": v.valid_member_type}
@@ -105,12 +106,18 @@ class MemberService:
         if fields.get("member_type") == "student":
             active = self.db.query_one("SELECT COUNT(*) c FROM loans WHERE member_id=? AND return_date IS NULL",
                                        (member_id,))["c"]
-            if active > 3:
-                raise BusinessRuleError("Cannot become a student: more than 3 active loans.")
+            ready = self.db.query_one("SELECT COUNT(*) c FROM reservations "
+                                      "WHERE member_id=? AND status='READY'", (member_id,))["c"]
+            if active + ready > 3:
+                raise BusinessRuleError("Cannot become a student: active loans and ready reservations "
+                                        "would exceed the limit of 3.")
         if fields:
             with self.db.transaction():
                 self.db.execute("UPDATE members SET " + ", ".join(f"{k} = ?" for k in fields) +
                                 " WHERE member_id = ?", (*fields.values(), member_id))
+            if ("member_type" in fields and fields["member_type"] != member.member_type
+                    and self.on_eligibility_change):
+                self.on_eligibility_change()
         return self.get_member(member_id)
 
     def list_members(self):
@@ -133,10 +140,28 @@ class ReservationService:
         return self.db.query_one("SELECT COUNT(*) c FROM reservations WHERE book_id=? AND status='READY'",
                                  (book_id,))["c"]
 
+    def count_ready_for_member(self, member_id):
+        return self.db.query_one("SELECT COUNT(*) c FROM reservations "
+                                 "WHERE member_id=? AND status='READY'", (member_id,))["c"]
+
     def get_ready(self, member_id, book_id):
         row = self.db.query_one("SELECT * FROM reservations WHERE member_id=? AND book_id=? AND status='READY'",
                                 (member_id, book_id))
         return Reservation.from_row(row) if row else None
+
+    def _is_eligible(self, member_id, book_id):
+        """Check current loan rules and leave room for existing READY holds."""
+        member = self.members.get_member(member_id)
+        active = self.db.query_one("SELECT COUNT(*) c FROM loans "
+                                   "WHERE member_id=? AND return_date IS NULL", (member_id,))["c"]
+        if active >= member.rules.max_loans:
+            return False
+        if self.db.query_one("SELECT 1 FROM loans WHERE member_id=? AND book_id=? "
+                             "AND return_date IS NULL", (member_id, book_id)):
+            return False
+        # A READY reservation holds one future loan slot so a member cannot
+        # accumulate more book holds than they are allowed to borrow.
+        return active + self.count_ready_for_member(member_id) < member.rules.max_loans
 
     def reserve(self, member_id, book_id):
         member, book = self.members.get_member(member_id), self.books.get_book(book_id)
@@ -154,16 +179,29 @@ class ReservationService:
         return Reservation.from_row(self.db.query_one("SELECT * FROM reservations WHERE reservation_id=?", (cur.lastrowid,)))
 
     def promote_waiting(self, book_id):
-        """Give free copies to the oldest WAITING reservations (chronological priority)."""
+        """Promote the oldest currently eligible requests for this book."""
         promoted = []
         with self.db.transaction():
             while self.books.get_book(book_id).available_copies - self.count_ready(book_id) > 0:
-                nxt = self.db.query_one("SELECT * FROM reservations WHERE book_id=? AND status='WAITING' "
-                                        "ORDER BY reservation_id LIMIT 1", (book_id,))
-                if not nxt:
+                waiting = self.db.query_all("SELECT * FROM reservations WHERE book_id=? AND status='WAITING' "
+                                            "ORDER BY reservation_id", (book_id,))
+                nxt = next((row for row in waiting
+                            if self._is_eligible(row["member_id"], book_id)), None)
+                if nxt is None:
                     break
                 self.db.execute("UPDATE reservations SET status='READY' WHERE reservation_id=?", (nxt["reservation_id"],))
                 promoted.append(Reservation.from_row({**dict(nxt), "status": "READY"}))
+        return promoted
+
+    def promote_all_waiting(self):
+        """Recheck queues after a member's loan capacity changes."""
+        queues = self.db.query_all(
+            "SELECT book_id, MIN(reservation_id) AS first_request FROM reservations "
+            "WHERE status='WAITING' GROUP BY book_id ORDER BY first_request")
+        promoted = []
+        with self.db.transaction():
+            for row in queues:
+                promoted.extend(self.promote_waiting(row["book_id"]))
         return promoted
 
     def cancel(self, reservation_id):
@@ -172,10 +210,12 @@ class ReservationService:
             raise NotFoundError(f"No reservation with id {reservation_id}.")
         if row["status"] not in ("WAITING", "READY"):
             raise BusinessRuleError(f"Reservation {reservation_id} is already {row['status']}.")
+        promoted = []
         with self.db.transaction():
             self.db.execute("UPDATE reservations SET status='CANCELLED' WHERE reservation_id=?", (reservation_id,))
             if row["status"] == "READY":
-                self.promote_waiting(row["book_id"])
+                promoted = self.promote_all_waiting()
+        return promoted
 
     def queue(self, book_id):
         self.books.get_book(book_id)
@@ -249,7 +289,8 @@ class LoanService:
         today = today or date.today()
         member, book = self.members.get_member(member_id), self.books.get_book(book_id)
         rules = member.rules
-        if self.active_count(member_id) >= rules.max_loans:
+        active = self.active_count(member_id)
+        if active >= rules.max_loans:
             raise BusinessRuleError(f"{member.full_name} ({member.member_type}) already has "
                                     f"{rules.max_loans} active loans, the maximum allowed.")
         if self.db.query_one("SELECT 1 FROM loans WHERE member_id=? AND book_id=? AND return_date IS NULL",
@@ -258,6 +299,10 @@ class LoanService:
         if book.available_copies <= 0:
             raise BusinessRuleError(f"All {book.total_copies} copies of '{book.title}' are borrowed. You can reserve it.")
         mine = self.reservations.get_ready(member_id, book_id)
+        other_ready = self.reservations.count_ready_for_member(member_id) - (1 if mine else 0)
+        if active + other_ready >= rules.max_loans:
+            raise BusinessRuleError(f"{member.full_name} has no free loan slot: active loans and ready "
+                                    "reservations already use the limit.")
         if not mine and book.available_copies - self.reservations.count_ready(book_id) <= 0:
             raise BusinessRuleError(f"The free copy of '{book.title}' is held for a member whose reservation is ready.")
         due = today + timedelta(days=rules.loan_days)
@@ -291,7 +336,9 @@ class LoanService:
         with self.db.transaction():
             self.db.execute("UPDATE loans SET return_date=? WHERE loan_id=?", (today.isoformat(), loan.loan_id))
             penalty = self.penalties.create_for_loan(loan, days_late, today) if days_late else None
-            promoted = self.reservations.promote_waiting(book_id)
+            # Returning any title frees a member loan slot, so another queue
+            # may now have an eligible member even if that title did not change.
+            promoted = self.reservations.promote_all_waiting()
         loan = Loan.from_row(self.db.query_one("SELECT * FROM loans WHERE loan_id=?", (loan.loan_id,)))
         return ReturnResult(loan, days_late, penalty, promoted)
 

@@ -10,6 +10,7 @@ class LibrarySystem:
         self.books = BookService(self.db)
         self.members = MemberService(self.db)
         self.reservations = ReservationService(self.db, self.books, self.members)
+        self.members.on_eligibility_change = self.reservations.promote_all_waiting
         self.penalties = PenaltyService(self.db)
         self.loans = LoanService(self.db, self.books, self.members, self.reservations, self.penalties)
         self.stats = StatisticsService(self.db, self.loans, self.books)
